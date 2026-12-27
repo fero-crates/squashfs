@@ -1,0 +1,13 @@
+[package]
+name = "squashfs"
+version = "0.1.0"
+description = "Pure-Fero SquashFS v4.0 (gzip-compressed) read-only filesystem image builder"
+license = "MIT"
+repository = "https://github.com/fero-crates/squashfs"
+authors = ["Fero Contributors"]
+categories = ["compression", "filesystem"]
+keywords = ["squashfs", "filesystem", "appimage", "linux", "image"]
+
+[dependencies]
+compress = { version = "0.2.2", default-features = false, features = ["zlib"] }
+errors = "0.1"

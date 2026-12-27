@@ -1,0 +1,16 @@
+use std::bench::{Bencher, black_box};
+
+use squashfs::SquashFsBuilder;
+
+#[bench]
+fn squashfs_build_32k(b: &mut Bencher) {
+    let payload = b"squashfs benchmark content line\n".repeat(1024);
+    b.set_bytes(payload.len() as u64);
+    b.iter(|| {
+        let mut sq = SquashFsBuilder::new();
+        sq.add_file("usr/bin/app", 0o755, black_box(payload.clone()))
+            .unwrap();
+        let img = sq.finish().unwrap();
+        black_box(img.len())
+    });
+}

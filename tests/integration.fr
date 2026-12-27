@@ -1,0 +1,20 @@
+use squashfs::SquashFsBuilder;
+
+#[test]
+fn integration_squashfs_nested_tree() {
+    let mut sq = SquashFsBuilder::new();
+    sq.add_dir("usr/share/demo").unwrap();
+    sq.add_file("AppRun", 0o755, b"#!/bin/sh\nexec \"$@\"\n".to_vec())
+        .unwrap();
+    sq.add_file("usr/bin/demo", 0o755, vec![0x90u8; 4096])
+        .unwrap();
+    sq.add_file("usr/share/demo/cfg.txt", 0o644, b"ok=1\n".to_vec())
+        .unwrap();
+    sq.add_symlink(".DirIcon", "demo.png").unwrap();
+
+    let img = sq.finish().unwrap();
+    assert_eq!(&img[0..4], b"hsqs");
+    assert_eq!(img.len() % 4096, 0);
+    let inodes = u32::from_le_bytes([img[4], img[5], img[6], img[7]]);
+    assert!(inodes >= 8);
+}

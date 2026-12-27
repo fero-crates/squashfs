@@ -1,0 +1,478 @@
+//! Pure-Fero SquashFS v4.0 (little-endian, gzip-compressed) read-only filesystem image builder.
+//!
+//! Suitable for Linux AppImage Type-2 payloads, embedded rootfs images, and read-only archives.
+//!
+//! # Quick Start
+//!
+//! ```fero
+//! use squashfs::SquashFsBuilder;
+//!
+//! let mut sq = SquashFsBuilder::new();
+//! sq.add_file("usr/bin/hello", 0o755, b"#!/bin/sh\necho hi\n".to_vec())
+//!     .unwrap();
+//! sq.add_symlink(".DirIcon", "hello.png").unwrap();
+//! let img = sq.finish().unwrap();
+//! assert_eq!(&img[0..4], b"hsqs");
+//! assert_eq!(img.len() % 4096, 0);
+//! ```
+
+#![deny(missing_docs)]
+
+use std::{collections::BTreeMap, io::Write};
+
+use compress::{Compression, write::ZlibEncoder};
+use errors::Error;
+
+const SQUASHFS_MAGIC: u32 = 0x7371_7368; // "hsqs"
+const DATA_BLOCK_SIZE: usize = 131_072; // 128 KiB
+const DATA_BLOCK_LOG: u16 = 17;
+const META_BLOCK_MAX: usize = 8192;
+const COMP_GZIP: u16 = 1;
+const FLAG_NO_FRAGMENTS: u16 = 0x0010;
+const FLAG_NO_XATTRS: u16 = 0x0200;
+const INVALID_TABLE: u64 = 0xffff_ffff_ffff_ffff;
+
+const INODE_BASIC_DIR: u16 = 1;
+const INODE_BASIC_FILE: u16 = 2;
+const INODE_BASIC_SYMLINK: u16 = 3;
+
+/// Error returned while constructing a SquashFS v4.0 filesystem image.
+#[derive(Debug, Error)]
+pub enum SquashFsError {
+    /// Underlying I/O or zlib compression error.
+    #[error("I/O error: {0}")]
+    Io(
+        #[from]
+        std::io::Error,
+    ),
+    /// Invalid path or tree structure.
+    #[error("SquashFS format error: {0}")]
+    Format(String),
+}
+
+/// Result alias for SquashFS operations.
+pub type Result<T> = std::result::Result<T, SquashFsError>;
+
+enum SqNodeKind {
+    Dir { children: BTreeMap<String, usize> },
+    File { mode: u32, data: Vec<u8> },
+    Symlink { target: String },
+}
+
+struct SqNode {
+    ino: u32,
+    parent_ino: u32,
+    kind: SqNodeKind,
+}
+
+/// Pure-Fero SquashFS v4.0 filesystem image builder.
+pub struct SquashFsBuilder {
+    nodes: Vec<SqNode>,
+}
+
+impl SquashFsBuilder {
+    /// Creates an empty SquashFS v4 builder initialized with a root directory.
+    pub fn new() -> SquashFsBuilder {
+        SquashFsBuilder {
+            nodes: vec![SqNode {
+                ino: 0,
+                parent_ino: 0,
+                kind: SqNodeKind::Dir {
+                    children: BTreeMap::new(),
+                },
+            }],
+        }
+    }
+
+    /// Ensures a directory path exists inside the filesystem.
+    pub fn add_dir(&mut self, rel_path: &str) -> Result<()> {
+        let _ = self.ensure_dir(rel_path)?;
+        Ok(())
+    }
+
+    /// Adds a regular file with Unix permission bits `mode` and payload `data`.
+    pub fn add_file(&mut self, rel_path: &str, mode: u32, data: Vec<u8>) -> Result<()> {
+        let clean = rel_path.trim_matches('/');
+        if clean.is_empty() {
+            return Err(SquashFsError::Format(
+                "SquashFS file path is empty".to_string(),
+            ));
+        }
+        let (dir_part, name) = clean
+            .rfind('/')
+            .map_or(("", clean), |idx| (&clean[..idx], &clean[idx + 1..]));
+        let parent_idx = self.ensure_dir(dir_part)?;
+        let new_idx = self.nodes.len();
+        self.nodes.push(SqNode {
+            ino: 0,
+            parent_ino: 0,
+            kind: SqNodeKind::File {
+                mode: mode & 0o7777,
+                data,
+            },
+        });
+        if let SqNodeKind::Dir { ref mut children } = self.nodes[parent_idx].kind {
+            children.insert(name.to_string(), new_idx);
+        }
+        Ok(())
+    }
+
+    /// Adds a symbolic link at `rel_path` pointing to `target`.
+    pub fn add_symlink(&mut self, rel_path: &str, target: &str) -> Result<()> {
+        let clean = rel_path.trim_matches('/');
+        if clean.is_empty() {
+            return Err(SquashFsError::Format(
+                "SquashFS symlink path is empty".to_string(),
+            ));
+        }
+        let (dir_part, name) = clean
+            .rfind('/')
+            .map_or(("", clean), |idx| (&clean[..idx], &clean[idx + 1..]));
+        let parent_idx = self.ensure_dir(dir_part)?;
+        let new_idx = self.nodes.len();
+        self.nodes.push(SqNode {
+            ino: 0,
+            parent_ino: 0,
+            kind: SqNodeKind::Symlink {
+                target: target.to_string(),
+            },
+        });
+        if let SqNodeKind::Dir { ref mut children } = self.nodes[parent_idx].kind {
+            children.insert(name.to_string(), new_idx);
+        }
+        Ok(())
+    }
+
+    fn ensure_dir(&mut self, rel_dir: &str) -> Result<usize> {
+        let mut cur = 0usize;
+        for part in rel_dir.split('/').filter(|s| !s.is_empty()) {
+            let existing = match self.nodes[cur].kind {
+                SqNodeKind::Dir { ref children } => children.get(part).copied(),
+                _ => {
+                    return Err(SquashFsError::Format(
+                        format!(
+                        "SquashFS path component `{part}` has non-directory parent"
+                    ),
+                    ));
+                }
+            };
+            if let Some(next) = existing {
+                cur = next;
+            } else {
+                let new_idx = self.nodes.len();
+                self.nodes.push(SqNode {
+                    ino: 0,
+                    parent_ino: 0,
+                    kind: SqNodeKind::Dir {
+                        children: BTreeMap::new(),
+                    },
+                });
+                if let SqNodeKind::Dir { ref mut children } = self.nodes[cur].kind {
+                    children.insert(part.to_string(), new_idx);
+                }
+                cur = new_idx;
+            }
+        }
+        Ok(cur)
+    }
+
+    /// Finalizes and returns the 4096-byte-padded SquashFS v4.0 image bytes.
+    pub fn finish(mut self) -> Result<Vec<u8>> {
+        let mut order: Vec<usize> = Vec::with_capacity(self.nodes.len());
+        let mut parent_of = vec![0usize; self.nodes.len()];
+        collect_postorder(&self.nodes, 0, 0, &mut parent_of, &mut order);
+
+        for (seq, &node_idx) in order.iter().enumerate() {
+            self.nodes[node_idx].ino = (seq + 1) as u32;
+        }
+        for &node_idx in &order {
+            let p_idx = parent_of[node_idx];
+            self.nodes[node_idx].parent_ino = self.nodes[p_idx].ino;
+        }
+        let inode_count = order.len() as u32;
+
+        let mut img = vec![0u8; 96];
+
+        let mut file_layouts: Vec<(u32, Vec<u32>)> = vec![(0, Vec::new()); self.nodes.len()];
+        for &node_idx in &order {
+            if let SqNodeKind::File { ref data, .. } = self.nodes[node_idx].kind {
+                let blocks_start = img.len() as u32;
+                let mut sizes = Vec::new();
+                let mut pos = 0usize;
+                while pos < data.len() {
+                    let end = (pos + DATA_BLOCK_SIZE).min(data.len());
+                    let chunk = &data[pos..end];
+                    let compressed = zlib_compress(chunk)?;
+                    if compressed.len() < chunk.len() {
+                        img.extend_from_slice(&compressed);
+                        sizes.push(compressed.len() as u32);
+                    } else {
+                        img.extend_from_slice(chunk);
+                        sizes.push((chunk.len() as u32) | 0x0100_0000);
+                    }
+                    pos = end;
+                }
+                file_layouts[node_idx] = (blocks_start, sizes);
+            }
+        }
+
+        let mut inode_meta = MetaWriter::new();
+        let mut dir_meta = MetaWriter::new();
+        let mut inode_refs: Vec<(u32, u16, u16)> = vec![(0, 0, 0); self.nodes.len()];
+
+        for &node_idx in &order {
+            let ino = self.nodes[node_idx].ino;
+            let parent_ino = self.nodes[node_idx].parent_ino;
+            match self.nodes[node_idx].kind {
+                SqNodeKind::File { mode, ref data } => {
+                    let (blocks_start, ref block_sizes) = file_layouts[node_idx];
+                    let (blk_off, in_off) = inode_meta.position();
+                    let mut rec = Vec::with_capacity(32 + block_sizes.len() * 4);
+                    write_inode_common(&mut rec, INODE_BASIC_FILE, mode as u16, ino);
+                    rec.extend_from_slice(&blocks_start.to_le_bytes());
+                    rec.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
+                    rec.extend_from_slice(&0u32.to_le_bytes());
+                    rec.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                    for &bs in block_sizes {
+                        rec.extend_from_slice(&bs.to_le_bytes());
+                    }
+                    inode_meta.write_all(&rec)?;
+                    inode_refs[node_idx] = (blk_off, in_off, INODE_BASIC_FILE);
+                }
+                SqNodeKind::Symlink { ref target } => {
+                    let (blk_off, in_off) = inode_meta.position();
+                    let tb = target.as_bytes();
+                    let mut rec = Vec::with_capacity(24 + tb.len());
+                    write_inode_common(&mut rec, INODE_BASIC_SYMLINK, 0o777, ino);
+                    rec.extend_from_slice(&1u32.to_le_bytes());
+                    rec.extend_from_slice(&(tb.len() as u32).to_le_bytes());
+                    rec.extend_from_slice(tb);
+                    inode_meta.write_all(&rec)?;
+                    inode_refs[node_idx] = (blk_off, in_off, INODE_BASIC_SYMLINK);
+                }
+                SqNodeKind::Dir { ref children } => {
+                    let (dir_blk_off, dir_in_off) = dir_meta.position();
+                    let mut dir_uncompressed_bytes = 0usize;
+                    let mut subdir_count: u32 = 0;
+
+                    let child_list: Vec<(&String, usize)> =
+                        children.iter().map(|(k, &v)| (k, v)).collect();
+                    let mut ci = 0usize;
+                    while ci < child_list.len() {
+                        let first_child = child_list[ci].1;
+                        let group_blk = inode_refs[first_child].0;
+                        let base_ino = self.nodes[first_child].ino;
+                        let mut end = ci + 1;
+                        while end < child_list.len() && (end - ci) < 256 {
+                            let c_idx = child_list[end].1;
+                            let diff = self.nodes[c_idx].ino as i64 - base_ino as i64;
+                            if inode_refs[c_idx].0 != group_blk
+                                || diff < i16::MIN as i64
+                                || diff > i16::MAX as i64
+                            {
+                                break;
+                            }
+                            end += 1;
+                        }
+                        let count = (end - ci) as u32;
+                        let mut hdr = Vec::with_capacity(12);
+                        hdr.extend_from_slice(&(count - 1).to_le_bytes());
+                        hdr.extend_from_slice(&group_blk.to_le_bytes());
+                        hdr.extend_from_slice(&base_ino.to_le_bytes());
+                        dir_meta.write_all(&hdr)?;
+                        dir_uncompressed_bytes += hdr.len();
+
+                        for &(cname, c_idx) in &child_list[ci..end] {
+                            let (_, c_in_off, c_type) = inode_refs[c_idx];
+                            if c_type == INODE_BASIC_DIR {
+                                subdir_count += 1;
+                            }
+                            let ino_diff = (self.nodes[c_idx].ino as i32 - base_ino as i32) as i16;
+                            let nb = cname.as_bytes();
+                            let mut ent = Vec::with_capacity(8 + nb.len());
+                            ent.extend_from_slice(&c_in_off.to_le_bytes());
+                            ent.extend_from_slice(&ino_diff.to_le_bytes());
+                            ent.extend_from_slice(&c_type.to_le_bytes());
+                            ent.extend_from_slice(&((nb.len() - 1) as u16).to_le_bytes());
+                            ent.extend_from_slice(nb);
+                            dir_meta.write_all(&ent)?;
+                            dir_uncompressed_bytes += ent.len();
+                        }
+                        ci = end;
+                    }
+
+                    let (blk_off, in_off) = inode_meta.position();
+                    let mut rec = Vec::with_capacity(32);
+                    write_inode_common(&mut rec, INODE_BASIC_DIR, 0o755, ino);
+                    rec.extend_from_slice(&dir_blk_off.to_le_bytes());
+                    rec.extend_from_slice(&(2 + subdir_count).to_le_bytes());
+                    rec.extend_from_slice(&((dir_uncompressed_bytes + 3) as u16).to_le_bytes());
+                    rec.extend_from_slice(&dir_in_off.to_le_bytes());
+                    rec.extend_from_slice(&parent_ino.to_le_bytes());
+                    inode_meta.write_all(&rec)?;
+                    inode_refs[node_idx] = (blk_off, in_off, INODE_BASIC_DIR);
+                }
+            }
+        }
+
+        let inode_table = inode_meta.finish()?;
+        let dir_table = dir_meta.finish()?;
+
+        let (root_blk, root_off, _) = inode_refs[0];
+        let root_inode_ref: u64 = ((root_blk as u64) << 16) | (root_off as u64);
+
+        let inode_table_start = img.len() as u64;
+        img.extend_from_slice(&inode_table);
+
+        let dir_table_start = img.len() as u64;
+        img.extend_from_slice(&dir_table);
+
+        let mut id_meta = MetaWriter::new();
+        id_meta.write_all(&0u32.to_le_bytes())?;
+        let id_block_bytes = id_meta.finish()?;
+        let id_block_offset = img.len() as u64;
+        img.extend_from_slice(&id_block_bytes);
+        let id_table_start = img.len() as u64;
+        img.extend_from_slice(&id_block_offset.to_le_bytes());
+
+        let bytes_used = img.len() as u64;
+        let rem = img.len() % 4096;
+        if rem != 0 {
+            img.resize(img.len() + (4096 - rem), 0);
+        }
+
+        let mut sb = [0u8; 96];
+        sb[0..4].copy_from_slice(&SQUASHFS_MAGIC.to_le_bytes());
+        sb[4..8].copy_from_slice(&inode_count.to_le_bytes());
+        sb[8..12].copy_from_slice(&0u32.to_le_bytes());
+        sb[12..16].copy_from_slice(&(DATA_BLOCK_SIZE as u32).to_le_bytes());
+        sb[16..20].copy_from_slice(&0u32.to_le_bytes());
+        sb[20..22].copy_from_slice(&COMP_GZIP.to_le_bytes());
+        sb[22..24].copy_from_slice(&DATA_BLOCK_LOG.to_le_bytes());
+        sb[24..26].copy_from_slice(&(FLAG_NO_FRAGMENTS | FLAG_NO_XATTRS).to_le_bytes());
+        sb[26..28].copy_from_slice(&1u16.to_le_bytes());
+        sb[28..30].copy_from_slice(&4u16.to_le_bytes());
+        sb[30..32].copy_from_slice(&0u16.to_le_bytes());
+        sb[32..40].copy_from_slice(&root_inode_ref.to_le_bytes());
+        sb[40..48].copy_from_slice(&bytes_used.to_le_bytes());
+        sb[48..56].copy_from_slice(&id_table_start.to_le_bytes());
+        sb[56..64].copy_from_slice(&INVALID_TABLE.to_le_bytes());
+        sb[64..72].copy_from_slice(&inode_table_start.to_le_bytes());
+        sb[72..80].copy_from_slice(&dir_table_start.to_le_bytes());
+        sb[80..88].copy_from_slice(&INVALID_TABLE.to_le_bytes());
+        sb[88..96].copy_from_slice(&INVALID_TABLE.to_le_bytes());
+        img[0..96].copy_from_slice(&sb);
+
+        Ok(img)
+    }
+}
+
+impl Default for SquashFsBuilder {
+    fn default() -> SquashFsBuilder {
+        SquashFsBuilder::new()
+    }
+}
+
+fn collect_postorder(
+    nodes: &[SqNode],
+    idx: usize,
+    parent: usize,
+    parent_of: &mut [usize],
+    order: &mut Vec<usize>,
+) {
+    parent_of[idx] = parent;
+    if let SqNodeKind::Dir { ref children } = nodes[idx].kind {
+        for &child in children.values() {
+            collect_postorder(nodes, child, idx, parent_of, order);
+        }
+    }
+    order.push(idx);
+}
+
+fn write_inode_common(out: &mut Vec<u8>, ty: u16, mode: u16, ino: u32) {
+    out.extend_from_slice(&ty.to_le_bytes());
+    out.extend_from_slice(&mode.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&ino.to_le_bytes());
+}
+
+struct MetaWriter {
+    blocks: Vec<u8>,
+    pending: Vec<u8>,
+}
+
+impl MetaWriter {
+    fn new() -> MetaWriter {
+        MetaWriter {
+            blocks: Vec::new(),
+            pending: Vec::with_capacity(META_BLOCK_MAX),
+        }
+    }
+
+    fn position(&self) -> (u32, u16) {
+        (self.blocks.len() as u32, self.pending.len() as u16)
+    }
+
+    fn write_all(&mut self, mut data: &[u8]) -> Result<()> {
+        while !data.is_empty() {
+            let space = META_BLOCK_MAX - self.pending.len();
+            let take = data.len().min(space);
+            self.pending.extend_from_slice(&data[..take]);
+            data = &data[take..];
+            if self.pending.len() == META_BLOCK_MAX {
+                self.flush_block()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn flush_block(&mut self) -> Result<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let compressed = zlib_compress(&self.pending)?;
+        if compressed.len() < self.pending.len() {
+            let hdr = compressed.len() as u16;
+            self.blocks.extend_from_slice(&hdr.to_le_bytes());
+            self.blocks.extend_from_slice(&compressed);
+        } else {
+            let hdr = (self.pending.len() as u16) | 0x8000;
+            self.blocks.extend_from_slice(&hdr.to_le_bytes());
+            self.blocks.extend_from_slice(&self.pending);
+        }
+        self.pending.clear();
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<Vec<u8>> {
+        self.flush_block()?;
+        Ok(self.blocks)
+    }
+}
+
+fn zlib_compress(data: &[u8]) -> Result<Vec<u8>> {
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(data)?;
+    enc.finish().map_err(SquashFsError::Io)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_valid_squashfs_superblock() {
+        let mut sq = SquashFsBuilder::new();
+        sq.add_dir("usr/share").unwrap();
+        sq.add_file("usr/bin/app", 0o755, b"hello squashfs ".repeat(64))
+            .unwrap();
+        sq.add_symlink(".DirIcon", "app.png").unwrap();
+        let bytes = sq.finish().unwrap();
+        assert_eq!(&bytes[0..4], b"hsqs");
+        assert_eq!(bytes.len() % 4096, 0);
+        assert_eq!(u16::from_le_bytes([bytes[28], bytes[29]]), 4);
+        assert_eq!(u16::from_le_bytes([bytes[30], bytes[31]]), 0);
+    }
+}
