@@ -35,6 +35,11 @@ const INVALID_TABLE: u64 = 0xffff_ffff_ffff_ffff;
 const INODE_BASIC_DIR: u16 = 1;
 const INODE_BASIC_FILE: u16 = 2;
 const INODE_BASIC_SYMLINK: u16 = 3;
+const INODE_EXT_DIR: u16 = 8;
+const INODE_EXT_FILE: u16 = 9;
+const NO_XATTR: u32 = 0xffff_ffff;
+const NAME_MAX: usize = 256;
+const SYMLINK_MAX: usize = 4095;
 
 /// Error returned while constructing a SquashFS v4.0 filesystem image.
 #[derive(Debug, Error)]
@@ -101,6 +106,7 @@ impl SquashFsBuilder {
         let (dir_part, name) = clean
             .rfind('/')
             .map_or(("", clean), |idx| (&clean[..idx], &clean[idx + 1..]));
+        check_name(name)?;
         let parent_idx = self.ensure_dir(dir_part)?;
         let new_idx = self.nodes.len();
         self.nodes.push(SqNode {
@@ -125,9 +131,15 @@ impl SquashFsBuilder {
                 "SquashFS symlink path is empty".to_string(),
             ));
         }
+        if target.is_empty() || target.len() > SYMLINK_MAX || target.contains('\0') {
+            return Err(SquashFsError::Format(
+                format!("invalid SquashFS symlink target for `{clean}`"),
+            ));
+        }
         let (dir_part, name) = clean
             .rfind('/')
             .map_or(("", clean), |idx| (&clean[..idx], &clean[idx + 1..]));
+        check_name(name)?;
         let parent_idx = self.ensure_dir(dir_part)?;
         let new_idx = self.nodes.len();
         self.nodes.push(SqNode {
@@ -145,7 +157,8 @@ impl SquashFsBuilder {
 
     fn ensure_dir(&mut self, rel_dir: &str) -> Result<usize> {
         let mut cur = 0usize;
-        for part in rel_dir.split('/').filter(|s| !s.is_empty()) {
+        for part in rel_dir.split('/').filter(|s| !s.is_empty() && *s != ".") {
+            check_name(part)?;
             let existing = match self.nodes[cur].kind {
                 SqNodeKind::Dir { ref children } => children.get(part).copied(),
                 _ => {
@@ -193,10 +206,10 @@ impl SquashFsBuilder {
 
         let mut img = vec![0u8; 96];
 
-        let mut file_layouts: Vec<(u32, Vec<u32>)> = vec![(0, Vec::new()); self.nodes.len()];
+        let mut file_layouts: Vec<(u64, Vec<u32>)> = vec![(0, Vec::new()); self.nodes.len()];
         for &node_idx in &order {
             if let SqNodeKind::File { ref data, .. } = self.nodes[node_idx].kind {
-                let blocks_start = img.len() as u32;
+                let blocks_start = img.len() as u64;
                 let mut sizes = Vec::new();
                 let mut pos = 0usize;
                 while pos < data.len() {
@@ -228,11 +241,23 @@ impl SquashFsBuilder {
                     let (blocks_start, ref block_sizes) = file_layouts[node_idx];
                     let (blk_off, in_off) = inode_meta.position();
                     let mut rec = Vec::with_capacity(32 + block_sizes.len() * 4);
-                    write_inode_common(&mut rec, INODE_BASIC_FILE, mode as u16, ino);
-                    rec.extend_from_slice(&blocks_start.to_le_bytes());
-                    rec.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
-                    rec.extend_from_slice(&0u32.to_le_bytes());
-                    rec.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                    let size = data.len() as u64;
+                    if blocks_start > u32::MAX as u64 || size > u32::MAX as u64 {
+                        write_inode_common(&mut rec, INODE_EXT_FILE, mode as u16, ino);
+                        rec.extend_from_slice(&blocks_start.to_le_bytes());
+                        rec.extend_from_slice(&size.to_le_bytes());
+                        rec.extend_from_slice(&0u64.to_le_bytes()); // sparse bytes
+                        rec.extend_from_slice(&1u32.to_le_bytes()); // links
+                        rec.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
+                        rec.extend_from_slice(&0u32.to_le_bytes());
+                        rec.extend_from_slice(&NO_XATTR.to_le_bytes());
+                    } else {
+                        write_inode_common(&mut rec, INODE_BASIC_FILE, mode as u16, ino);
+                        rec.extend_from_slice(&(blocks_start as u32).to_le_bytes());
+                        rec.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
+                        rec.extend_from_slice(&0u32.to_le_bytes());
+                        rec.extend_from_slice(&(size as u32).to_le_bytes());
+                    }
                     for &bs in block_sizes {
                         rec.extend_from_slice(&bs.to_le_bytes());
                     }
@@ -303,12 +328,26 @@ impl SquashFsBuilder {
 
                     let (blk_off, in_off) = inode_meta.position();
                     let mut rec = Vec::with_capacity(32);
-                    write_inode_common(&mut rec, INODE_BASIC_DIR, 0o755, ino);
-                    rec.extend_from_slice(&dir_blk_off.to_le_bytes());
-                    rec.extend_from_slice(&(2 + subdir_count).to_le_bytes());
-                    rec.extend_from_slice(&((dir_uncompressed_bytes + 3) as u16).to_le_bytes());
-                    rec.extend_from_slice(&dir_in_off.to_le_bytes());
-                    rec.extend_from_slice(&parent_ino.to_le_bytes());
+                    // The size counts three bytes more than there are.
+                    let listing = dir_uncompressed_bytes + 3;
+                    let links = 2 + subdir_count;
+                    if let Ok(small) = u16::try_from(listing) {
+                        write_inode_common(&mut rec, INODE_BASIC_DIR, 0o755, ino);
+                        rec.extend_from_slice(&dir_blk_off.to_le_bytes());
+                        rec.extend_from_slice(&links.to_le_bytes());
+                        rec.extend_from_slice(&small.to_le_bytes());
+                        rec.extend_from_slice(&dir_in_off.to_le_bytes());
+                        rec.extend_from_slice(&parent_ino.to_le_bytes());
+                    } else {
+                        write_inode_common(&mut rec, INODE_EXT_DIR, 0o755, ino);
+                        rec.extend_from_slice(&links.to_le_bytes());
+                        rec.extend_from_slice(&(listing as u32).to_le_bytes());
+                        rec.extend_from_slice(&dir_blk_off.to_le_bytes());
+                        rec.extend_from_slice(&parent_ino.to_le_bytes());
+                        rec.extend_from_slice(&0u16.to_le_bytes()); // no index
+                        rec.extend_from_slice(&dir_in_off.to_le_bytes());
+                        rec.extend_from_slice(&NO_XATTR.to_le_bytes());
+                    }
                     inode_meta.write_all(&rec)?;
                     inode_refs[node_idx] = (blk_off, in_off, INODE_BASIC_DIR);
                 }
@@ -371,6 +410,20 @@ impl Default for SquashFsBuilder {
     fn default() -> SquashFsBuilder {
         SquashFsBuilder::new()
     }
+}
+
+fn check_name(name: &str) -> Result<()> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.len() > NAME_MAX
+        || name.contains('\0')
+    {
+        return Err(SquashFsError::Format(
+            format!("invalid SquashFS file name `{name}`"),
+        ));
+    }
+    Ok(())
 }
 
 fn collect_postorder(
@@ -474,5 +527,71 @@ mod tests {
         assert_eq!(bytes.len() % 4096, 0);
         assert_eq!(u16::from_le_bytes([bytes[28], bytes[29]]), 4);
         assert_eq!(u16::from_le_bytes([bytes[30], bytes[31]]), 0);
+    }
+    /// Unpacks the metadata blocks in `table`; also gives where each of them starts.
+    fn unpack(table: &[u8]) -> (Vec<u8>, BTreeMap<usize, usize>) {
+        let mut out = Vec::new();
+        let mut starts = BTreeMap::new();
+        let mut pos = 0;
+        while pos < table.len() {
+            let head = u16::from_le_bytes([table[pos], table[pos + 1]]);
+            let len = (head & 0x7fff) as usize;
+            starts.insert(pos, out.len());
+            let body = &table[pos + 2..pos + 2 + len];
+            if head & 0x8000 != 0 {
+                out.extend_from_slice(body);
+            } else {
+                std::io::Read::read_to_end(&mut compress::read::ZlibDecoder::new(body), &mut out)
+                    .unwrap();
+            }
+            pos += 2 + len;
+        }
+        (out, starts)
+    }
+
+    fn le(b: &[u8], at: usize, n: usize) -> usize {
+        (0..n).fold(0, |v, i| v | (b[at + i] as usize) << (8 * i))
+    }
+
+    #[test]
+    fn big_directories_keep_all_their_files() {
+        let mut sq = SquashFsBuilder::new();
+        for i in 0..4000 {
+            sq.add_file(&format!("file_number_{i:05}.txt"), 0o644, Vec::new())
+                .unwrap();
+        }
+        let img = sq.finish().unwrap();
+        let (inodes, inode_starts) = unpack(&img[le(&img, 64, 8)..le(&img, 72, 8)]);
+        let dir_table = le(&img, 72, 8);
+        // The id table follows; its block is the last thing before the list of its blocks.
+        let (dirs, dir_starts) = unpack(&img[dir_table..le(&img, le(&img, 48, 8), 8)]);
+        let root = inode_starts[&le(&img, 34, 4)] + le(&img, 32, 2);
+        assert_eq!(le(&inodes, root, 2), INODE_EXT_DIR as usize);
+        let size = le(&inodes, root + 20, 4) - 3;
+        let mut pos = dir_starts[&le(&inodes, root + 24, 4)] + le(&inodes, root + 34, 2);
+        let end = pos + size;
+        let mut names = 0;
+        while pos < end {
+            let count = le(&dirs, pos, 4) + 1;
+            pos += 12;
+            for _ in 0..count {
+                let len = le(&dirs, pos + 6, 2) + 1;
+                let name = std::str::from_utf8(&dirs[pos + 8..pos + 8 + len]).unwrap();
+                assert_eq!(name, format!("file_number_{names:05}.txt"));
+                names += 1;
+                pos += 8 + len;
+            }
+        }
+        assert_eq!((names, pos), (4000, end));
+    }
+
+    #[test]
+    fn refuses_names_that_cannot_be_stored() {
+        let mut sq = SquashFsBuilder::new();
+        for name in ["..", "a/../b", "a/.", "a\0b", "x".repeat(257).as_str()] {
+            assert!(sq.add_file(name, 0o644, Vec::new()).is_err());
+        }
+        assert!(sq.add_symlink("l", "").is_err());
+        sq.add_file("./a/x", 0o644, Vec::new()).unwrap();
     }
 }
